@@ -46,6 +46,9 @@ export interface SearchOptions {
   pickOtherResults?: boolean
   proxy?: string
   maxQueueRetries?: number
+  // Overall wall-clock cap (ms) for waiting in the iqdb queue.
+  // Default: 10 minutes.
+  maxQueueWaitMs?: number
   onQueuePosition?: (position: number) => void
 }
 

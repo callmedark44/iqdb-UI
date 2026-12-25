@@ -5,10 +5,61 @@ import express from 'express'
 import multer from 'multer'
 
 const app = express()
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } })
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 16, fieldSize: 64 * 1024 }
+})
 const port = process.env.PORT || 3333
+// Bind to loopback by default: this UI has no authentication and searches
+// through the configured proxy, so exposing it to the LAN must be opt-in
+// via HOST=0.0.0.0.
+const host = process.env.HOST || '127.0.0.1'
 const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY
-console.log('Proxy:', proxy || '(none)')
+
+function redactProxy (value: string | undefined): string {
+  if (!value) return '(none)'
+  try {
+    const u = new URL(value)
+    if (u.username) u.username = '***'
+    if (u.password) u.password = '***'
+    return u.href
+  } catch {
+    return '(set)'
+  }
+}
+console.log('Proxy:', redactProxy(proxy))
+
+// The iqdb queue makes each search long-lived; cap concurrency and rate so
+// one client cannot pin the process (and the upstream queue) indefinitely.
+const MAX_IN_FLIGHT = 2
+const RATE_LIMIT = 20 // searches per IP per window
+const RATE_WINDOW_MS = 10 * 60 * 1000
+let inFlight = 0
+const searchTimestamps = new Map<string, number[]>()
+
+function rateLimited (ip: string): boolean {
+  const now = Date.now()
+  const recent = (searchTimestamps.get(ip) || []).filter(t => now - t < RATE_WINDOW_MS)
+  if (recent.length >= RATE_LIMIT) {
+    searchTimestamps.set(ip, recent)
+    return true
+  }
+  recent.push(now)
+  searchTimestamps.set(ip, recent)
+  return false
+}
+
+const IMAGE_MAGIC: Array<{ type: string, test: (b: Buffer) => boolean }> = [
+  { type: 'image/jpeg', test: b => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { type: 'image/png', test: b => b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  { type: 'image/gif', test: b => b.length > 6 && b.subarray(0, 6).toString('ascii').startsWith('GIF8') },
+  { type: 'image/webp', test: b => b.length > 12 && b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WEBP' },
+  { type: 'image/bmp', test: b => b.length > 2 && b[0] === 0x42 && b[1] === 0x4d }
+]
+
+function looksLikeImage (file: Express.Multer.File): boolean {
+  return IMAGE_MAGIC.some(m => m.test(file.buffer))
+}
 
 const services: { value: Service; label: string; origin: 'www' | '3d' }[] = [
   { value: Service.Danbooru, label: 'Danbooru', origin: 'www' },
@@ -159,8 +210,12 @@ submitBtn.addEventListener('click', async (e) => {
   const url = document.getElementById('url').value.trim()
   if (file) fd.append('file', file)
   if (url) fd.append('url', url)
-  fd.append('origin', document.querySelector('.origin-tab.active')?.dataset.origin || 'www')
-  document.querySelectorAll('#servicesBox input:checked').forEach(cb => fd.append('services', cb.value))
+  const origin = document.querySelector('.origin-tab.active')?.dataset.origin || 'www'
+  fd.append('origin', origin)
+  // Only the visible origin's services: the other origin's checkboxes stay
+  // checked while hidden and must not be sent along.
+  document.querySelectorAll('#servicesBox .svc[data-origin="' + origin + '"] input:checked')
+    .forEach(cb => fd.append('services', cb.value))
   fd.append('ignoreColors', document.getElementById('ignoreColors').checked ? '1' : '0')
   fd.append('pickOtherResults', document.getElementById('pickOtherResults').checked ? '1' : '0')
 
@@ -179,34 +234,51 @@ submitBtn.addEventListener('click', async (e) => {
     clearTimeout(queueTimer)
     loadingDiv.style.display = 'none'
     submitBtn.disabled = false
-    resultsDiv.innerHTML = '<div class="error-card">' + (err.message || 'Connection failed') + '</div>'
+    resultsDiv.innerHTML = '<div class="error-card">' + escapeHtml(err.message || 'Connection failed') + '</div>'
   }
 })
 
+// Everything in the response ultimately comes from iqdb's HTML, so treat
+// it as untrusted: escape text and only allow http(s) URLs into the DOM.
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]))
+}
+function safeUrl(value) {
+  try {
+    const u = new URL(String(value ?? ''))
+    return (u.protocol === 'http:' || u.protocol === 'https:') ? escapeHtml(u.href) : '#'
+  } catch { return '#' }
+}
+
 function renderResults(data) {
-  let html = '<div class="meta">Searched ' + data.searched.toLocaleString() + ' images in ' + data.timeSeconds + 's</div>'
+  const searched = Number(data.searched) || 0
+  const timeSeconds = Number(data.timeSeconds) || 0
+  let html = '<div class="meta">Searched ' + searched.toLocaleString() + ' images in ' + timeSeconds + 's</div>'
 
   if (data.thumbnailSrc) {
-    html += '<div class="thumbnail-preview"><img src="' + data.thumbnailSrc + '" alt="Your image"></div>'
+    html += '<div class="thumbnail-preview"><img src="' + safeUrl(data.thumbnailSrc) + '" alt="Your image"></div>'
   }
 
-  if (data.results.length === 0) {
+  const results = Array.isArray(data.results) ? data.results : []
+  if (results.length === 0) {
     html += '<p style="color:#8b949e">No results found.</p>'
   } else {
     html += '<div class="results">'
-    for (const r of data.results) {
-      const matchClass = 'match-' + r.match
-      const typeClass = 'type-' + r.type
-      const thumbSrc = r.thumbnail?.fixedSrc || ''
-      const src = r.sources[0] || {}
+    for (const r of results) {
+      const match = ['best', 'additional', 'possible', 'other'].includes(r.match) ? r.match : 'other'
+      const type = ['safe', 'ero', 'explicit', 'unrated'].includes(r.type) ? r.type : 'unrated'
+      const thumbSrc = safeUrl(r.thumbnail?.fixedSrc || '')
+      const src = (Array.isArray(r.sources) && r.sources[0]) || {}
       html += '<div class="result-card">'
-      html += '<a href="' + (src.fixedHref || '#') + '" target="_blank" rel="noopener"><img src="' + thumbSrc + '" alt="" loading="lazy"></a>'
+      html += '<a href="' + safeUrl(src.fixedHref || '#') + '" target="_blank" rel="noopener"><img src="' + thumbSrc + '" alt="" loading="lazy"></a>'
       html += '<div class="result-info">'
-      html += '<div class="result-match ' + matchClass + '">' + r.match + '</div>'
-      html += '<div class="result-sim">' + r.similarity + '%</div>'
-      html += '<div class="result-source">' + (src.service || '') + '</div>'
-      html += '<div><span class="result-type ' + typeClass + '">' + r.type + '</span></div>'
-      if (r.width && r.height) html += '<div class="result-dims">' + r.width + '×' + r.height + '</div>'
+      html += '<div class="result-match match-' + match + '">' + escapeHtml(match) + '</div>'
+      html += '<div class="result-sim">' + (Number(r.similarity) || 0) + '%</div>'
+      html += '<div class="result-source">' + escapeHtml(src.service || '') + '</div>'
+      html += '<div><span class="result-type type-' + type + '">' + escapeHtml(type) + '</span></div>'
+      if (r.width && r.height) html += '<div class="result-dims">' + (Number(r.width) || 0) + '×' + (Number(r.height) || 0) + '</div>'
       html += '</div></div>'
     }
     html += '</div>'
@@ -214,10 +286,10 @@ function renderResults(data) {
 
   html += '<div class="other-links">Also search on: '
   const o = data.otherSearchHrefs || {}
-  if (o.saucenao) html += '<a href="' + o.saucenao + '" target="_blank" rel="noopener">SauceNao</a>'
-  if (o.ascii2d) html += '<a href="' + o.ascii2d + '" target="_blank" rel="noopener">ascii2d</a>'
-  if (o.google) html += '<a href="' + o.google + '" target="_blank" rel="noopener">Google</a>'
-  if (o.tineye) html += '<a href="' + o.tineye + '" target="_blank" rel="noopener">TinEye</a>'
+  if (o.saucenao) html += '<a href="' + safeUrl(o.saucenao) + '" target="_blank" rel="noopener">SauceNao</a>'
+  if (o.ascii2d) html += '<a href="' + safeUrl(o.ascii2d) + '" target="_blank" rel="noopener">ascii2d</a>'
+  if (o.google) html += '<a href="' + safeUrl(o.google) + '" target="_blank" rel="noopener">Google</a>'
+  if (o.tineye) html += '<a href="' + safeUrl(o.tineye) + '" target="_blank" rel="noopener">TinEye</a>'
   html += '</div>'
 
   resultsDiv.innerHTML = html
@@ -228,22 +300,54 @@ function renderResults(data) {
 })
 
 app.post('/search', upload.single('file'), async (req, res) => {
-  const url = req.body.url?.trim()
+  const url = typeof req.body.url === 'string' ? req.body.url.trim() : ''
   const file = req.file
 
   if (!url && !file) {
     return res.status(400).json({ error: 'Provide an image URL or upload a file' })
   }
+  if (url && file) {
+    return res.status(400).json({ error: 'Provide either an image URL or an uploaded file, not both' })
+  }
+  if (url) {
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      return res.status(400).json({ error: 'Invalid image URL' })
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return res.status(400).json({ error: 'Image URL must start with http:// or https://' })
+    }
+  }
+  if (file && !looksLikeImage(file)) {
+    return res.status(400).json({ error: 'Uploaded file is not a supported image (JPEG, PNG, GIF, WebP or BMP)' })
+  }
 
+  const origin: 'www' | '3d' = req.body.origin === '3d' ? '3d' : 'www'
+  const selected = ([] as string[]).concat(req.body.services || []).filter(Boolean)
+  const allowed = services.filter(s => s.origin === origin).map(s => s.value as string)
+  const invalid = selected.filter(s => !allowed.includes(s))
+  if (invalid.length > 0) {
+    return res.status(400).json({ error: 'Invalid service(s) for this origin: ' + invalid.join(', ') })
+  }
+  if (selected.length === 0) {
+    return res.status(400).json({ error: 'Select at least one site to search' })
+  }
+
+  if (inFlight >= MAX_IN_FLIGHT) {
+    return res.status(429).json({ error: 'Too many searches in progress, try again shortly' })
+  }
+  if (rateLimited(req.ip || 'unknown')) {
+    return res.status(429).json({ error: 'Rate limit exceeded, try again later' })
+  }
+
+  inFlight++
   try {
     const ignoreColors = req.body.ignoreColors === '1'
     const pickOtherResults = req.body.pickOtherResults === '1'
-    const origin: 'www' | '3d' = req.body.origin === '3d' ? '3d' : 'www'
-    const selected = ([] as string[]).concat(req.body.services || []).filter(Boolean)
 
-    const website: any = { origin }
-    if (selected.length > 0) website.services = selected
-
+    const website: any = { origin, services: selected }
     const opts: any = { website, ignoreColors, pickOtherResults }
     if (proxy) opts.proxy = proxy
 
@@ -251,8 +355,11 @@ app.post('/search', upload.single('file'), async (req, res) => {
     const result = await search(input, opts)
     res.json(result)
   } catch (e: any) {
+    // Details stay in the server log; clients get a generic message.
     console.error('Search error:', e)
-    res.status(500).json({ error: e.message || e.code || 'Search failed' })
+    res.status(500).json({ error: 'Search failed' })
+  } finally {
+    inFlight--
   }
 })
 
@@ -264,6 +371,6 @@ app.use((err: any, _req: any, res: any, _next: any) => {
   res.status(500).json({ error: 'Server error' })
 })
 
-app.listen(port, () => {
-  console.log('IQDB Search UI: http://localhost:' + port)
+app.listen(Number(port), host, () => {
+  console.log('IQDB Search UI: http://' + host + ':' + port)
 })

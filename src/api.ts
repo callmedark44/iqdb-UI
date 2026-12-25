@@ -12,29 +12,63 @@ export async function search (input: SearchInput, options?: SearchOptions): Prom
   const cookieJar = new CookieJar()
   const baseOpts = buildBaseOptions(options)
   const maxRetries = options?.maxQueueRetries ?? 30
+  // Overall wall-clock cap for the queue loop, on top of the retry count:
+  // 30 retries x (10s wait + 120s request timeout) could otherwise pin a
+  // caller for the better part of an hour.
+  const maxQueueWaitMs = options?.maxQueueWaitMs ?? 10 * 60 * 1000
+  const deadline = Date.now() + maxQueueWaitMs
 
-  const url = WebsiteUrls[options?.website?.origin || 'www']
+  const origin = options?.website?.origin || 'www'
+  const url = WebsiteUrls[origin]
   if (!url) throw new Error('Invalid website origin: ' + options?.website?.origin)
+  validateServices(origin, options?.website?.services)
 
   let response = await postSearch(input, options, baseOpts, cookieJar)
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     const result = tryParseResponse(response, options)
     if (result !== undefined) return result
 
+    if (attempt >= maxRetries) break
+
     const pos = parseQueuePosition(response)
-    if (pos !== undefined) {
-      options?.onQueuePosition?.(pos)
-    } else {
-      options?.onQueuePosition?.(-1)
-    }
+    options?.onQueuePosition?.(pos !== undefined ? pos : -1)
 
     const wait = pos !== undefined ? Math.min(pos * 2000, 10000) : 3000
-    await new Promise(r => setTimeout(r, wait))
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await new Promise(r => setTimeout(r, Math.min(wait, remaining)))
+    if (Date.now() >= deadline) break
     response = await get(url, baseOpts, cookieJar)
   }
 
-  throw new Error('iqdb queue timeout after ' + maxRetries + ' retries')
+  throw new Error('iqdb queue timeout after ' + maxRetries + ' retries / ' + maxQueueWaitMs + 'ms')
+}
+
+// Services belong to exactly one origin. Sending another origin's service
+// (or an unknown name) used to be silently dropped, so iqdb applied its own
+// defaults instead of the caller's selection.
+const OriginServices: Record<Website, Service[]> = {
+  www: [
+    Service.Danbooru, Service.Konachan, Service.Yandere, Service.Gelbooru,
+    Service.SankakuChannel, Service.EShuushuu, Service.Zerochan, Service.AnimePictures
+  ],
+  '3d': [Service.ThreeDBooru, Service.IdolComplex]
+}
+
+export function validateServices (origin: Website, services?: readonly string[]): void {
+  if (services === undefined) return
+  if (!Array.isArray(services) || services.length === 0) {
+    throw new Error('No services selected for origin ' + origin)
+  }
+  const allowed = OriginServices[origin]
+  const invalid = services.filter(s => !allowed.includes(s as Service))
+  if (invalid.length > 0) {
+    throw new Error(
+      'Invalid service(s) for origin ' + origin + ': ' + invalid.join(', ') +
+      ' (allowed: ' + allowed.join(', ') + ')'
+    )
+  }
 }
 
 const WebsiteUrls: Record<Website, string> = {
@@ -89,10 +123,11 @@ function postSearch (input: SearchInput, options: SearchOptions | undefined, bas
     throw new Error('Expected input to be a string, buffer or a Readable stream')
   }
 
-  if (options?.website?.services && Array.isArray(options?.website?.services)) {
+  if (options?.website?.services) {
+    // validateServices() in search() has already rejected unknown or
+    // cross-origin names, so every id here exists.
     for (const service of options.website.services) {
-      const id = ServiceIdMappings[service as Service]
-      id && formData.append('service[]', id)
+      formData.append('service[]', ServiceIdMappings[service as Service])
     }
   }
 
@@ -123,8 +158,9 @@ function tryParseResponse (response: string, options?: SearchOptions): SearchRes
   if (error) throw new Error(error)
 
   if (hasSearchedMetadata($)) {
-    const metadata = parseMetadata($)
-    const results = parseResults($, options?.pickOtherResults)
+    const origin = options?.website?.origin || 'www'
+    const metadata = parseMetadata($, origin)
+    const results = parseResults($, options?.pickOtherResults, origin)
     return { ...metadata, results }
   }
 
@@ -165,7 +201,7 @@ function parseError ($: cheerio.CheerioAPI): string | undefined {
   }
 }
 
-function parseMetadata ($: cheerio.CheerioAPI) {
+function parseMetadata ($: cheerio.CheerioAPI, origin: Website) {
   const $searchedEls = $('body p')
   const $searchedEl = $searchedEls.map((_i: number, $el: AnyNode) => {
     const text = $($el).text().toLowerCase()
@@ -176,13 +212,14 @@ function parseMetadata ($: cheerio.CheerioAPI) {
   const searchedText = $searchedEl.text()
   const searchedTextParts = searchedText.split(' ')
   if (!searchedTextParts[1]) throw new Error('Unexpected response from iqdb (no search metadata found)')
-  const searched = parseInt(searchedTextParts[1].replace(/,/g, '').trim())
-  const timeSeconds = parseFloat(searchedTextParts[4].trim())
+  const searched = parseInt(searchedTextParts[1].replace(/,/g, '').trim()) || 0
+  const timeSeconds = parseFloat((searchedTextParts[4] || '').trim()) || 0
   const timeMilliseconds = timeSeconds * 1000
 
   const $yourImageEl = $('body div#pages').children().first().find('img')
-  const yourImageSrc = $yourImageEl.attr('src') as string
-  const fixedYourImageSrc = fixedHref(yourImageSrc)
+  const yourImageSrc = $yourImageEl.attr('src')
+  const fixedYourImageSrc = fixedHref(yourImageSrc, origin)
+  const encodedThumb = encodeURIComponent(fixedYourImageSrc)
 
   return {
     searched,
@@ -190,25 +227,25 @@ function parseMetadata ($: cheerio.CheerioAPI) {
     timeMilliseconds,
     thumbnailSrc: fixedYourImageSrc,
     otherSearchHrefs: {
-      saucenao: `https://saucenao.com/search.php?&url=${fixedYourImageSrc}`,
-      ascii2d: `https://ascii2d.net/search/url/${fixedYourImageSrc}`,
-      google: `https://lens.google.com/uploadbyurl?url=${fixedYourImageSrc}`,
-      tineye: `https://tineye.com/search?url=${fixedYourImageSrc}`
+      saucenao: `https://saucenao.com/search.php?&url=${encodedThumb}`,
+      ascii2d: `https://ascii2d.net/search/url/${encodedThumb}`,
+      google: `https://lens.google.com/uploadbyurl?url=${encodedThumb}`,
+      tineye: `https://tineye.com/search?url=${encodedThumb}`
     }
   }
 }
 
-function parseResults ($: cheerio.CheerioAPI, pickOtherResults?: boolean): SearchResult[] {
+function parseResults ($: cheerio.CheerioAPI, pickOtherResults: boolean | undefined, origin: Website): SearchResult[] {
   let results = $('body div#pages')
     .children()
-    .map((_i: number, $pageEl: AnyNode) => parseResultsPage($, $pageEl))
+    .map((_i: number, $pageEl: AnyNode) => parseResultsPage($, $pageEl, origin))
     .get() as SearchResult[]
 
   const $moreEl = pickOtherResults ? $('body div#more1') : undefined
   if ($moreEl && $moreEl.length > 0) {
     const moreResults = $($moreEl).find('div.pages')
       .children()
-      .map((_i: number, $pageEl: AnyNode) => parseResultsPage($, $pageEl))
+      .map((_i: number, $pageEl: AnyNode) => parseResultsPage($, $pageEl, origin))
       .get() as SearchResult[]
     if (moreResults.length > 0) {
       results = results.concat(moreResults)
@@ -217,7 +254,7 @@ function parseResults ($: cheerio.CheerioAPI, pickOtherResults?: boolean): Searc
   return results
 }
 
-function parseResultsPage ($: cheerio.CheerioAPI, $pageEl: AnyNode): SearchResult | undefined {
+function parseResultsPage ($: cheerio.CheerioAPI, $pageEl: AnyNode, origin: Website): SearchResult | undefined {
   const $rows = $($pageEl).find('table tr')
   if ($rows.length <= 0) return undefined
 
@@ -227,14 +264,15 @@ function parseResultsPage ($: cheerio.CheerioAPI, $pageEl: AnyNode): SearchResul
   if ($thumbnailImageEl.length <= 0) return undefined
 
   const matchText = $matchEl.length > 0 ? $matchEl.text().toLowerCase() : 'other'
-  const thumbnailLinkHref = $thumbnailLinkEl.attr('href') as string
-  const thumbnailImageSrc = $thumbnailImageEl.attr('src') as string
-  const thumbnailImageAlt = $thumbnailImageEl.attr('alt') as string
+  const thumbnailLinkHref = $thumbnailLinkEl.attr('href') || ''
+  const thumbnailImageSrc = $thumbnailImageEl.attr('src') || ''
+  const thumbnailImageAlt = $thumbnailImageEl.attr('alt')
 
-  const match = matchText.replace(/match/g, '').trim()
+  const rawMatch = matchText.replace(/match/g, '').trim()
+  const match = (['best', 'additional', 'possible'].includes(rawMatch) ? rawMatch : 'other') as SearchResult['match']
   const thumbnail: SearchResult['thumbnail'] = {
     src: thumbnailImageSrc,
-    fixedSrc: fixedHref(thumbnailImageSrc),
+    fixedSrc: fixedHref(thumbnailImageSrc, origin),
     ...parseImageProperties(thumbnailImageAlt)
   }
 
@@ -243,11 +281,11 @@ function parseResultsPage ($: cheerio.CheerioAPI, $pageEl: AnyNode): SearchResul
   const otherSources = $sourceEl.find('span.el a').map((_i: number, $el: AnyNode) => {
     const ref = $($el)
     const service = ref.text().trim().toLowerCase()
-    const href = ref.attr('href') as string
+    const href = ref.attr('href') || ''
     return {
       service: SourceNamedServiceMappings[service],
       href,
-      fixedHref: fixedHref(href)
+      fixedHref: fixedHref(href, origin)
     }
   }).get() as SearchResult['sources']
 
@@ -255,7 +293,7 @@ function parseResultsPage ($: cheerio.CheerioAPI, $pageEl: AnyNode): SearchResul
     {
       service: SourceNamedServiceMappings[firstSource],
       href: thumbnailLinkHref,
-      fixedHref: fixedHref(thumbnailLinkHref)
+      fixedHref: fixedHref(thumbnailLinkHref, origin)
     }
   ].concat(otherSources)
 
@@ -268,12 +306,13 @@ function parseResultsPage ($: cheerio.CheerioAPI, $pageEl: AnyNode): SearchResul
   if (dimensionOrTypeMatch) {
     width = dimensionOrTypeMatch[1] ? parseInt(dimensionOrTypeMatch[1]) : 0
     height = dimensionOrTypeMatch[2] ? parseInt(dimensionOrTypeMatch[2]) : 0
-    type = (dimensionOrTypeMatch[3] || dimensionOrTypeMatch[4]).toLowerCase() as SearchResult['type']
+    const rawType = (dimensionOrTypeMatch[3] || dimensionOrTypeMatch[4] || '').toLowerCase()
+    type = (['safe', 'ero', 'explicit'].includes(rawType) ? rawType : 'unrated') as SearchResult['type']
   }
 
   const $similarityEl = $($rows[$matchEl.length + 3]).find('td')
   const similarityTexts = $similarityEl.text().trim().split(' ')
-  const similarity = parseInt(similarityTexts[0].replace('%', ''))
+  const similarity = parseInt((similarityTexts[0] || '').replace('%', '')) || 0
   const similarityPercentage = similarity / 100
 
   return {
@@ -288,16 +327,22 @@ function parseResultsPage ($: cheerio.CheerioAPI, $pageEl: AnyNode): SearchResul
   } as SearchResult
 }
 
-function fixedHref (href: string): string {
-  if (href[0] === '/' && href[1] === '/') {
-    return 'http:' + href
-  } else if (href[0] === '/') {
-    return 'https://iqdb.org' + href
-  } return href
+// Resolve a possibly-relative href from an iqdb page against the origin it
+// came from (3d pages must not be glued onto iqdb.org). Missing attributes
+// and non-http(s) schemes (javascript:, data:, ...) yield ''.
+export function fixedHref (href: string | undefined, origin: Website = 'www'): string {
+  if (!href) return ''
+  if (href.startsWith('//')) return 'https:' + href
+  try {
+    const resolved = new URL(href, WebsiteUrls[origin])
+    return (resolved.protocol === 'http:' || resolved.protocol === 'https:') ? resolved.href : ''
+  } catch {
+    return ''
+  }
 }
 
-function parseImageProperties (alt: string) {
-  const parts = alt.split(' ')
+function parseImageProperties (alt: string | undefined) {
+  const parts = (alt || '').split(' ')
   const properties: Record<string, string | string[]> = {}
   let tmp = ''
   for (const part of parts) {

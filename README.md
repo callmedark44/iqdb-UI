@@ -139,6 +139,26 @@ export interface SearchResponse {
 }
 ```
 
+## Web UI
+
+`server.ts` is a small local web UI on top of the library:
+
+```shell
+npm install
+npm start
+```
+
+It listens on `127.0.0.1:3333` by default. The UI has no authentication and
+searches through the proxy from `HTTPS_PROXY`/`HTTP_PROXY` (if set), so only
+expose it beyond your own machine deliberately:
+
+- `HOST` — bind address (default `127.0.0.1`; set `0.0.0.0` for LAN access)
+- `PORT` — port (default `3333`)
+
+The web UI's runtime packages (`express`, `multer`, `ts-node`, `typescript`)
+are `optionalDependencies`, so library consumers do not install them; do not
+install with `--omit=optional` if you want to run the UI.
+
 ## License
 
 Apache-2.0

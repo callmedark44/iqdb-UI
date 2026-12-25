@@ -18,6 +18,7 @@
     "build": "npm run clean && tsc",
     "start": "ts-node -T server.ts",
     "test": "ts-node -T test/index.ts",
+    "test:unit": "ts-node -T test/unit.ts",
     "prepublishOnly": "npm run build"
   },
   "files": [
@@ -34,19 +35,21 @@
   ],
   "dependencies": {
     "cheerio": "^1.2.0",
-    "express": "^5.2.1",
     "form-data": "^4.0.0",
     "got": "^11.0.0",
     "hpagent": "^1.2.0",
-    "multer": "^2.2.0",
     "tough-cookie": "^6.0.2"
+  },
+  "optionalDependencies": {
+    "express": "^5.2.1",
+    "multer": "^2.2.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.0.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/multer": "^2.2.0",
     "@types/node": "^20.0.0",
-    "@types/tough-cookie": "^4.0.5",
-    "ts-node": "^10.9.2",
-    "typescript": "^5.0.0"
+    "@types/tough-cookie": "^4.0.5"
   }
 }
